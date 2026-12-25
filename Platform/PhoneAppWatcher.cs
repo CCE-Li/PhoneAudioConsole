@@ -1,22 +1,29 @@
+using System.Text.RegularExpressions;
 using SonicRoute.AndroidAudio;
 
 namespace PhoneAudioConsole.Platform;
 
 /// <summary>
 /// Reads which phone apps are currently playing audio, by parsing <c>dumpsys media_session</c>.
-/// Sessions list a <c>package=</c> line followed by a <c>state=PlaybackState {state=N, ...}</c> line
-/// where N == 3 means PLAYING. ROMs differ: AOSP prints <c>state=3(PLAYING)</c>, some (e.g. vivo)
-/// print <c>state=3,</c> — both are handled by reading the integer after the state key.
+/// Session blocks carry a <c>package=</c> line and a playback state line. Formats differ:
+/// AOSP prints <c>state=PlaybackState {state=3(PLAYING), ...}</c>, some ROMs print
+/// <c>state=PlaybackState {state=3, ...}</c>, vivo's Funtouch can print a bare <c>state=3,</c>
+/// or <c>state=PLAYING(3)</c>, and newer Android builds print <c>PlaybackState {state=3, ...}</c>.
+/// All forms are accepted.
 /// </summary>
 internal static class PhoneAppWatcher
 {
-    private const string StateKey = "state=PlaybackState {state=";
+    private static readonly Regex StateRegex = new(
+        @"(?:PlaybackState\s*\{\s*)?state\s*=\s*(?:(?<n>\d+)|PLAYING\s*\(\s*3\s*\))", RegexOptions.Compiled);
 
     public static async Task<IReadOnlyList<string>> GetPlayingPackagesAsync(AdbClient adb, AndroidDevice device, CancellationToken token)
     {
         string text = await adb.RunAsync(token, "-s", device.Serial, "shell", "dumpsys", "media_session").ConfigureAwait(false);
 
         var playing = new HashSet<string>(StringComparer.Ordinal);
+        // A session block begins with its `package=` line. States never carry across blocks, so
+        // every package line resets `current`; this keeps a stale package from inheriting the
+        // next session's PLAYING state when USB/volume/telecom sessions interleave.
         string? current = null;
         foreach (string raw in text.Split('\n'))
         {
@@ -26,6 +33,7 @@ internal static class PhoneAppWatcher
             if (package != null)
             {
                 current = package;
+                continue;
             }
 
             if (current != null && IsPlaying(line))
@@ -53,19 +61,24 @@ internal static class PhoneAppWatcher
 
     private static bool IsPlaying(string line)
     {
-        int index = line.IndexOf(StateKey, StringComparison.Ordinal);
-        if (index < 0)
+        if (!line.Contains("PlaybackState", StringComparison.Ordinal) && !line.StartsWith("state=", StringComparison.Ordinal))
         {
             return false;
         }
 
-        int start = index + StateKey.Length;
-        int end = start;
-        while (end < line.Length && char.IsAsciiDigit(line[end]))
+        foreach (Match match in StateRegex.Matches(line))
         {
-            end++;
+            if (match.Groups["n"].Success && int.TryParse(match.Groups["n"].Value, out int state) && state == 3)
+            {
+                return true;
+            }
+
+            if (match.Value.Contains("PLAYING", StringComparison.Ordinal))
+            {
+                return true;
+            }
         }
 
-        return end > start && int.TryParse(line.AsSpan(start, end - start), out int state) && state == 3;
+        return false;
     }
 }

@@ -210,16 +210,40 @@ public sealed class WasapiPcmPlayer : IPcmPlayer
     private readonly WasapiOut _output;
     public event Action<Exception>? Failed;
 
-    public WasapiPcmPlayer(AndroidPcmSource source, string? endpointId)
+    public WasapiPcmPlayer(AndroidPcmSource source, string? endpointId, Action<string>? log = null)
     {
-        _device = WasapiDeviceLease.Open(endpointId);
+        // A saved endpoint can disappear (unplugged headset, powered-off Bluetooth device). Opening
+        // or initializing it fails with AUDCLNT_E_DEVICE_INVALIDATED (0x88890004) before playback
+        // starts, so fall back to the default output instead of failing the whole takeover.
         try
         {
-            _output = new WasapiOut(_device.Device, AudioClientShareMode.Shared, true, 100);
-            _output.Init(source); // shared-mode conversion adapts to the endpoint's mix format
-            _output.PlaybackStopped += (_, e) => { if (e.Exception != null) Failed?.Invoke(e.Exception); };
+            (_device, _output) = Open(source, endpointId);
         }
-        catch { _output?.Dispose(); _device.Dispose(); throw; }
+        catch (Exception ex) when (!string.IsNullOrEmpty(endpointId))
+        {
+            log?.Invoke("音频输出设备不可用（" + endpointId + "），回退到系统默认输出：" + ex.Message);
+            (_device, _output) = Open(source, null);
+        }
+
+        _output.PlaybackStopped += (_, e) => { if (e.Exception != null) Failed?.Invoke(e.Exception); };
+    }
+
+    private static (WasapiDeviceLease Device, WasapiOut Output) Open(AndroidPcmSource source, string? endpointId)
+    {
+        var device = WasapiDeviceLease.Open(endpointId);
+        WasapiOut? output = null;
+        try
+        {
+            output = new WasapiOut(device.Device, AudioClientShareMode.Shared, true, 100);
+            output.Init(source); // shared-mode conversion adapts to the endpoint's mix format
+            return (device, output);
+        }
+        catch
+        {
+            output?.Dispose();
+            device.Dispose();
+            throw;
+        }
     }
     public void Play() => _output.Play();
     public void Stop() => _output.Stop();

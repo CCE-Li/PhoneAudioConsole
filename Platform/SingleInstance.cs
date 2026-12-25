@@ -16,9 +16,12 @@ internal sealed class SingleInstance : IDisposable
 
     public SingleInstance(string name)
     {
-        _mutex = new Mutex(initiallyOwned: true, @"Global\" + name, out bool createdNew);
+        // A per-user, per-session namespace avoids ACL conflicts with a leftover object created
+        // under another account/elevation (Global\ objects carry their creator's DACL).
+        string prefix = @"Local\";
+        _mutex = new Mutex(initiallyOwned: true, prefix + name, out bool createdNew);
         IsFirst = createdNew;
-        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Global\" + name + ".Show");
+        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, prefix + name + ".Show");
 
         if (IsFirst)
         {

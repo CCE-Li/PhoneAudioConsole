@@ -97,7 +97,7 @@ public sealed class PhoneCaptureSession : IAsyncDisposable
             Stream stream = await transport.ConnectAsync(device, _app, keepPhoneAudio: true, runToken).ConfigureAwait(false);
 
             var pcm = new AndroidPcmSource { Volume = Volatile.Read(ref _muted) ? 0f : Volatile.Read(ref _volume) / 100f };
-            var player = new WasapiPcmPlayer(pcm, _outputDeviceProvider());
+            var player = new WasapiPcmPlayer(pcm, _outputDeviceProvider(), _log);
             lock (_gate)
             {
                 _transport = transport;

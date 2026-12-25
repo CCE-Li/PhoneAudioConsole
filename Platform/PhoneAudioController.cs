@@ -440,14 +440,25 @@ public sealed class PhoneAudioController : IAsyncDisposable
         {
             _targetSerial = null;
             await TeardownAsync().ConfigureAwait(false);
+            // The bootstrap above already reports "not on WiFi" when the phone has no wlan route, so
+            // only show the generic WiFi hint when no USB device is present either. A Wi-Fi endpoint
+            // left behind after the phone's IP changed shows up as `offline`; "re-pair" is not
+            // something the user can do in Wi-Fi mode, so phrase it for wireless.
+            bool offlineWifi = devices.Any(d => d.State == "offline" && d.IsWifi);
             SetStatus(devices.Any(d => d.State == "unauthorized") ? "手机待授权（请在手机上允许 USB 调试）"
+                : _connection == ConnectionMode.Wifi && offlineWifi ? "WiFi 连接已断开（手机 IP 可能已变化），请重新插一次 USB 以刷新无线调试"
                 : devices.Any(d => d.State == "offline") ? "手机离线（请重新插拔或重新配对）"
-                : _connection == ConnectionMode.Wifi ? "WiFi 模式：未发现设备（先插一次 USB 可启用无线调试）"
+                : _connection == ConnectionMode.Wifi ? "WiFi 模式：未发现设备（先插一次 USB，且手机需连接 WiFi）"
                 : "USB 模式：未检测到 USB 设备（请检查数据线与 USB 调试授权）");
             return;
         }
 
         _targetSerial = target.Serial;
+        if (_connection == ConnectionMode.Wifi)
+        {
+            await DisconnectStaleWifiEndpointsAsync(devices, target, token).ConfigureAwait(false);
+        }
+
         await SweepStaleArtifactsAsync(target, token).ConfigureAwait(false);
 
         if (_scope == CaptureScope.Device)
@@ -568,6 +579,9 @@ public sealed class PhoneAudioController : IAsyncDisposable
     /// <summary>Removes temp server jars left on the phone by a previous crash. Runs once per device.</summary>
     private async Task SweepStaleArtifactsAsync(AndroidDevice device, CancellationToken token)
     {
+        // The glob path only matches /data/local/tmp/phonaudio_*.jar literally: device-side sh
+        // does not expand wildcards without a filesystem scan, so a failed session's jar would
+        // survive. Ask the shell to expand the glob itself.
         if (!_sweptSerials.Add(device.Serial))
         {
             return;
@@ -575,7 +589,7 @@ public sealed class PhoneAudioController : IAsyncDisposable
 
         try
         {
-            await _adb.RunAsync(token, "-s", device.Serial, "shell", "rm", "-f", "/data/local/tmp/phonaudio_*.jar").ConfigureAwait(false);
+            await _adb.RunAsync(token, "-s", device.Serial, "shell", "sh", "-c", "'rm -f /data/local/tmp/phonaudio_*.jar'").ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -584,6 +598,37 @@ public sealed class PhoneAudioController : IAsyncDisposable
         catch (Exception ex)
         {
             Log("Sweep stale jars: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Drops stale wireless endpoints left by a previous IP address so they do not accumulate in
+    /// `adb devices` and trigger confusing "offline" states. The active target is never touched.
+    /// </summary>
+    private async Task DisconnectStaleWifiEndpointsAsync(IReadOnlyList<AndroidDevice> devices, AndroidDevice target, CancellationToken token)
+    {
+        foreach (var device in devices)
+        {
+            if (!device.IsWifi
+                || device.State != "offline"
+                || string.Equals(device.Serial, target.Serial, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            try
+            {
+                await _adb.RunAsync(token, "disconnect", device.Serial).ConfigureAwait(false);
+                Log("WiFi cleanup: disconnected stale endpoint " + device.Serial);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Log("WiFi cleanup failed: " + ex.Message);
+            }
         }
     }
 
@@ -620,6 +665,7 @@ public sealed class PhoneAudioController : IAsyncDisposable
         if (ip == null)
         {
             Log("WiFi bootstrap: no device IP (phone not on WiFi?)");
+            SetStatus("WiFi 模式：手机未连接 WiFi，请先把手机和电脑连到同一个 WiFi");
             return false;
         }
 
@@ -669,6 +715,14 @@ public sealed class PhoneAudioController : IAsyncDisposable
             {
                 return match.Groups[1].Value;
             }
+        }
+
+        // No wlan route: the phone is on mobile data (ccmni) or has WiFi off. A cellular IP is
+        // unreachable from the LAN, so report "not on WiFi" instead of trying to connect to it.
+        var wlan = Regex.Match(route, @"\b(?:wlan\d*|wifi\d*|swlan\d*)\b", RegexOptions.IgnoreCase);
+        if (!wlan.Success)
+        {
+            return null;
         }
 
         var fallback = Regex.Match(route, @"(\d{1,3}(?:\.\d{1,3}){3})");
